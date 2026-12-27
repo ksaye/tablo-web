@@ -19,7 +19,7 @@ RUN dotnet publish src/TabloWeb/TabloWeb.csproj -c Release -o /app
 FROM mcr.microsoft.com/dotnet/aspnet:10.0
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg curl \
+ && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-extra curl \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

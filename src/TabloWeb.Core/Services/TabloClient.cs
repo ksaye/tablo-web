@@ -294,7 +294,10 @@ public sealed class TabloClient
     // Channel path -> the partner CDN's HLS playlist. Filled in by GetFastChannelsAsync and
     // read by WatchAsync, which is how a FAST channel plays through the same code path as a
     // tuner channel.
-    private readonly Dictionary<string, string> _fastStreams = new(StringComparer.Ordinal);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _fastStreams =
+        new(StringComparer.Ordinal);
+    private DateTime _fastStreamsLoadedUtc = DateTime.MinValue;
+    private static readonly TimeSpan FastStreamsMaxAge = TimeSpan.FromHours(6);
 
     /// <summary>
     /// The account's whole channel lineup as the cloud sees it — antenna channels AND the free
@@ -319,6 +322,7 @@ public sealed class TabloClient
             var path = FastChannelPrefix + c.Identifier;
             if (!string.IsNullOrWhiteSpace(c.Ott.StreamUrl))
                 _fastStreams[path] = FillStreamMacros(c.Ott.StreamUrl!);
+            _fastStreamsLoadedUtc = DateTime.UtcNow;
 
             list.Add(new GuideChannelWrap
             {
@@ -410,10 +414,27 @@ public sealed class TabloClient
         return results;
     }
 
+    /// <summary>
+    /// The programme's name. Normally the show's title — but some channels publish the provider's asset UUID there, e.g.
+    /// "276480e0-956e-4370-a1d9-40da09360513", while the airing's own title and the show's sort
+    /// title carry the real name ("It's Quieter in the Twilight"). Skip anything that is just
+    /// an id.
+    /// </summary>
+    internal static string? ShowTitle(CloudAiring a)
+    {
+        foreach (var t in new[] { a.Show?.Title, a.Title, a.Show?.SortTitle })
+            if (!string.IsNullOrWhiteSpace(t) && !LooksLikeId(t)) return t;
+        return a.Show?.Title ?? a.Title;
+    }
+
+    private static bool LooksLikeId(string s) =>
+        Guid.TryParseExact(s.Trim(), "D", out _) || Guid.TryParseExact(s.Trim(), "N", out _);
+
     /// <summary>Reshape a cloud airing as a device-style guide airing.</summary>
     private static GuideAiring ToGuideAiring(CloudAiring a, string channelPath)
     {
         var isMovie = string.Equals(a.Kind, "movieAiring", StringComparison.OrdinalIgnoreCase);
+        var showTitle = ShowTitle(a);
         return new GuideAiring
         {
             Path = FastAiringPrefix + a.Identifier,
@@ -422,12 +443,12 @@ public sealed class TabloClient
                 Datetime = a.Datetime,
                 Duration = a.Duration,
                 ChannelPath = channelPath,
-                ShowTitle = a.Show?.Title ?? a.Title
+                ShowTitle = showTitle
             },
             MovieAiring = isMovie
                 ? new MovieInfo
                 {
-                    Title = a.Show?.Title ?? a.Title,
+                    Title = showTitle,
                     Description = a.Description,
                     ReleaseYear = a.MovieAiring?.ReleaseYear
                 }
@@ -439,7 +460,9 @@ public sealed class TabloClient
                     // The cloud's "title" is the episode within "show" — except on the channels
                     // that just repeat the show title, where carrying it would print the same
                     // words twice as programme and sub-heading.
-                    Title = string.Equals(a.Title, a.Show?.Title, StringComparison.Ordinal) ? null : a.Title,
+                    Title = string.Equals(a.Title, showTitle, StringComparison.Ordinal)
+                            || string.Equals(a.Title, a.Show?.Title, StringComparison.Ordinal)
+                        ? null : a.Title,
                     Description = a.Description,
                     Number = a.Episode?.EpisodeNumber,
                     SeasonNumber = a.Episode?.Season?.Number,
@@ -606,17 +629,20 @@ public sealed class TabloClient
     /// and for a FAST channel, which streams from the channel partner's CDN and never touches
     /// the DVR or a tuner at all.
     /// </summary>
-    public Task<WatchResponse?> WatchAsync(string path, CancellationToken ct = default)
+    public async Task<WatchResponse?> WatchAsync(string path, CancellationToken ct = default)
     {
-        if (IsFast(path))
-            return Task.FromResult<WatchResponse?>(
-                _fastStreams.TryGetValue(path.TrimEnd('/'), out var url)
-                    ? new WatchResponse { PlaylistUrl = url }
-                    // Only happens if a cached path outlived the lineup that produced it.
-                    : throw new InvalidOperationException(
-                        "That streaming channel is no longer in the lineup. Refresh the guide."));
+        if (!IsFast(path))
+            return await DevicePostAsync<WatchResponse>(path.TrimEnd('/') + "/watch", "", ct);
 
-        return DevicePostAsync<WatchResponse>(path.TrimEnd('/') + "/watch", "", ct);
+        var key = path.TrimEnd('/');
+        // Loading the channel list fills the stream map, but a saved list can outlive the process
+        // that loaded it, and a partner can move its CDN address: load it here when needed or old.
+        if (!_fastStreams.ContainsKey(key) || DateTime.UtcNow - _fastStreamsLoadedUtc > FastStreamsMaxAge)
+            await GetFastChannelsAsync(ct);
+        return _fastStreams.TryGetValue(key, out var url)
+            ? new WatchResponse { PlaylistUrl = url }
+            : throw new InvalidOperationException(
+                "That streaming channel is no longer in the lineup. Refresh the guide.");
     }
 
     /// <summary>Delete a recording (path like /recordings/series/episodes/NNN).</summary>

@@ -169,6 +169,7 @@ public sealed class CloudAiring
 public sealed class CloudShow
 {
     [JsonPropertyName("title")] public string? Title { get; set; }
+    [JsonPropertyName("sortTitle")] public string? SortTitle { get; set; }
 }
 
 public sealed class CloudEpisode

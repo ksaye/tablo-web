@@ -44,6 +44,17 @@ async function api(path, options) {
 
 const pad = (n) => String(n).padStart(2, '0');
 
+/* "6 – 7 PM", "6:30 – 7 PM", "11:30 AM – 12:30 PM": when a live show runs. */
+function fmtSpan(start, durationSeconds) {
+  const end = new Date(start.getTime() + durationSeconds * 1000);
+  const part = (d, ampm) => {
+    const h = d.getHours() % 12 || 12, m = d.getMinutes();
+    return `${h}${m ? `:${pad(m)}` : ''}${ampm ? (d.getHours() >= 12 ? ' PM' : ' AM') : ''}`;
+  };
+  const sameHalf = (start.getHours() < 12) === (end.getHours() < 12);
+  return `${part(start, !sameHalf)} – ${part(end, true)}`;
+}
+
 function fmtClock(date) {
   let h = date.getHours(), m = date.getMinutes();
   const ampm = h >= 12 ? 'PM' : 'AM';
@@ -560,14 +571,26 @@ $('recSort').addEventListener('change', renderRecordings);
 
 // ------------------------------------------------------------------------ guide view
 
+// A page can stay open for days. The day list and the remembered guide window were both fixed when
+// the guide was first shown, so after a while they asked for a day that is no longer there.
+function guideDayRolledOver() {
+  const select = $('guideDay');
+  if (!select.options.length) return false;
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  return new Date(select.options[0].value).getTime() !== today.getTime();
+}
+
+// Returns true when it (re)built the list, i.e. on first use or because the date has changed.
 function buildDayPicker() {
   const select = $('guideDay');
-  if (select.options.length) return;
+  if (select.options.length && !guideDayRolledOver()) return false;
+  select.replaceChildren();
   const today = new Date(); today.setHours(0, 0, 0, 0);
   for (let i = 0; i < 14; i++) {
     const day = new Date(today.getTime() + i * 86400000);
     select.append(new Option(fmtDay(day), day.toISOString()));
   }
+  return true;
 }
 
 function defaultStartFor(day) {
@@ -584,8 +607,9 @@ function defaultStartFor(day) {
 }
 
 async function loadGuide(start) {
-  buildDayPicker();
-  if (!start) start = state.guide.start || defaultStartFor(new Date($('guideDay').value));
+  const rebuilt = buildDayPicker();
+  // A remembered window is only worth keeping while it is still the same day.
+  if (!start) start = (!rebuilt && state.guide.start) || defaultStartFor(new Date($('guideDay').value));
   state.guide.start = start;
 
   // Keep the day selector honest when the arrows walk past midnight.
@@ -758,7 +782,8 @@ let liveTitleUntil = 0;
 function showLiveTitle(channel, airing) {
   $('playerTitle').textContent = airing ? airing.title : `${channel.number} ${channel.callSign}`;
   $('playerSub').textContent = `${channel.number} ${channel.callSign}` +
-    (airing && airing.subtitle ? ` · ${airing.subtitle}` : '');
+    (airing && airing.subtitle ? ` · ${airing.subtitle}` : '') +
+    (airing ? ` · ${fmtSpan(new Date(airing.start), airing.durationSeconds)}` : '');
   // With no guide data for the channel there is no boundary to wait for, so settle for
   // looking again occasionally rather than on every tick.
   liveTitleUntil = airing

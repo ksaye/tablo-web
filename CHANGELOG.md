@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.3.0 — 2026-12-27 — Multi-view: a bigger picture for the channel you pick, and fewer commercials
+
+For the Fire TV app (1.2.0 or later), with two or three channels. The web page keeps its grid.
+
+- **The channel with the sound gets 75% of the width** and the others 25%, changed on the running
+  stream with no restart (`MosaicLayout.Spotlight`). Asked for with `"layout": "spotlight"` on
+  `POST /api/mosaic`; an ffmpeg that cannot do it falls back to the grid.
+- **Show titles** above the pictures, and with two channels **closed captions** under the small one.
+- **It moves off commercials** to a channel that is not in a break, and back afterwards, judged from
+  the style of the captions (`BreakDetector.cs`). `TABLOWEB_BREAK_SWITCH=0` turns it off.
+- The Docker image now includes `fonts-dejavu-extra`, for the titles.
+
+Also:
+
+- **The guide no longer comes up empty on a page left open for days.** The list of days is rebuilt
+  when the date changes.
+- **The player shows when a live programme runs** ("6 – 7 PM").
+- Free channels that publish an id instead of a film's name now show the name.
+- A free channel can be played before the channel list has been loaded.
+
 ## 2026-11-01 — Build output is no longer in the repository
 
 The `bin/` and `obj/` folders of both projects (63 files) had been committed, so every build left

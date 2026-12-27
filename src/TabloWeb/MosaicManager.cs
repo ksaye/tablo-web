@@ -55,8 +55,9 @@ public sealed class MosaicManager : IDisposable
         _tablo = tablo;
         _streams = streams;
         _log = log;
-        _root = Environment.GetEnvironmentVariable("TABLOWEB_MOSAIC_DIR")
-                ?? Path.Combine(env.ContentRootPath, "mosaic");
+        // Absolute, because ffmpeg is started inside the session folder (see StartFfmpeg).
+        _root = Path.GetFullPath(Environment.GetEnvironmentVariable("TABLOWEB_MOSAIC_DIR")
+                ?? Path.Combine(env.ContentRootPath, "mosaic"));
         try
         {
             if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
@@ -75,7 +76,7 @@ public sealed class MosaicManager : IDisposable
 
     /// <summary>Start (or replace) the mosaic. Pane order follows <paramref name="channelPaths"/>.</summary>
     public async Task<MosaicSession> StartAsync(
-        IReadOnlyList<string> channelPaths, bool remote, CancellationToken ct)
+        IReadOnlyList<string> channelPaths, MosaicLayout layout, bool remote, CancellationToken ct)
     {
         if (channelPaths.Count is < 2 or > 4)
             throw new ArgumentException("Multi-view needs between 2 and 4 channels.");
@@ -120,8 +121,14 @@ public sealed class MosaicManager : IDisposable
                     "Fewer than two of the chosen channels would tune. The others from the same "
                     + "transmitter are probably failing too — that is reception at the antenna.");
 
+            // Spotlight is for two or three panes; four is the ordinary grid.
+            if (sources.Count > 3) layout = MosaicLayout.Grid;
+            if (layout == MosaicLayout.Spotlight) _font ??= FindFont();
+
+        start:
             var session = new MosaicSession
             {
+                Layout = layout,
                 Id = Guid.NewGuid().ToString("n")[..12],
                 Dir = Path.Combine(_root, Guid.NewGuid().ToString("n")[..12]),
                 Channels = labels,
@@ -131,10 +138,19 @@ public sealed class MosaicManager : IDisposable
 
             StartFfmpeg(session, sources);
             _current = session;
+            if (session.Titles is not null) _ = KeepTitlesAsync(session);
 
             try
             {
                 await WaitForMasterAsync(session, ct);
+            }
+            catch (InvalidOperationException ex) when (layout == MosaicLayout.Spotlight)
+            {
+                // Spotlight leans on more of ffmpeg than the grid does; an odd build still gets a grid.
+                _log.LogWarning("Multi-view would not start with resizable panes ({Message}); using the grid", ex.Message);
+                StopInternal();
+                layout = MosaicLayout.Grid;
+                goto start;
             }
             catch
             {
@@ -142,11 +158,95 @@ public sealed class MosaicManager : IDisposable
                 throw;
             }
 
-            _log.LogInformation("Mosaic {Id} started: {Count} panes ({Where})",
-                session.Id, sources.Count, remote ? "off-network" : "local");
+            _log.LogInformation("Mosaic {Id} started: {Count} panes, {Layout} ({Where})",
+                session.Id, sources.Count, layout, remote ? "off-network" : "local");
             return session;
         }
         finally { _startGate.Release(); }
+    }
+
+    // Commercial breaks. The sound is switched by the page, so a move is only posted here
+    // (session.Move); the page polls for it, switches the sound, and asks for the resize the same
+    // way a button press does.
+
+    private BreakDetector? WatchBreaks(MosaicSession session, int pane)
+    {
+        if (Environment.GetEnvironmentVariable("TABLOWEB_BREAK_SWITCH") is "0") return null;
+        session.Switcher ??= new BreakSwitcher((to, why) =>
+        {
+            session.Move = new MosaicMove((session.Move?.Seq ?? 0) + 1, to);
+            _log.LogInformation("Breaks {Id}: moving to pane {Pane} ({Channel}) - {Why}",
+                session.Id, to + 1, session.Channels[to], why);
+        }, session.Channels.Count);
+        BreakDetector? detector = null;
+        detector = new BreakDetector((from, to, lasted) =>
+        {
+            _log.LogInformation("Breaks {Id}: pane {Pane} ({Channel}) {From} -> {To} after {Secs:F0}s{Quiet}",
+                session.Id, pane + 1, session.Channels[pane], from, to, lasted.TotalSeconds,
+                to == BreakDetector.State.Break ? $" (last live caption {detector!.Quiet.TotalSeconds:F0}s ago)" : "");
+            session.Switcher.Changed(pane, to, detector!.Steady);
+        });
+        detector.BecameSteady = () => session.Switcher.Changed(pane, BreakDetector.State.Programme);
+        return detector;
+    }
+
+    /// <summary>
+    /// The drawtext font option that works with this ffmpeg, or "" when none does: a build without
+    /// drawtext, or a machine with no fonts. Then multi-view simply has no titles or captions.
+    /// Windows builds of ffmpeg cannot look fonts up by name, so there the file is copied next to
+    /// the text files, which also avoids escaping a drive letter inside a filter.
+    /// </summary>
+    private string FindFont()
+    {
+        var dir = Path.Combine(_root, "fonttest");
+        try
+        {
+            Directory.CreateDirectory(dir);
+            if (OperatingSystem.IsWindows() && WindowsFont is { } ttf) File.Copy(ttf, Path.Combine(dir, "font.ttf"), true);
+            File.WriteAllText(Path.Combine(dir, "t.txt"), "Test");
+            var font = OperatingSystem.IsWindows() ? "fontfile=font.ttf" : "font='DejaVu Sans Condensed'";
+            var psi = new ProcessStartInfo(FfmpegFullPath)
+            { WorkingDirectory = dir, UseShellExecute = false, RedirectStandardError = true };
+            foreach (var a in new[] { "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=320x180:d=0.1",
+                         "-vf", $"drawtext=textfile=t.txt:reload=1:expansion=none:{font}", "-f", "null", "-" })
+                psi.ArgumentList.Add(a);
+            using var p = Process.Start(psi)!;
+            var error = p.StandardError.ReadToEndAsync();
+            if (p.WaitForExit(20_000) && p.ExitCode == 0) return font;
+            if (!p.HasExited) p.Kill();
+            _log.LogWarning("Multi-view will have no titles or captions: ffmpeg could not draw text ({Error})",
+                error.Result.Trim());
+        }
+        catch (Exception ex) { _log.LogWarning("Multi-view will have no titles or captions: {Message}", ex.Message); }
+        finally { try { Directory.Delete(dir, recursive: true); } catch { /* cleared at the next start */ } }
+        return "";
+    }
+
+    private string? _font;
+
+    private static string? WindowsFont =>
+        new[] { "arial.ttf", "segoeui.ttf", "tahoma.ttf" }
+            .Select(f => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Fonts), f))
+            .FirstOrDefault(File.Exists);
+
+    /// <summary>A path given relative to our own folder would not be found from the session's.</summary>
+    private string FfmpegFullPath =>
+        File.Exists(_streams.FfmpegPath) ? Path.GetFullPath(_streams.FfmpegPath) : _streams.FfmpegPath;
+
+    /// <summary>Titles from the guide (held in memory, so this asks nothing of the Tablo), looked
+    /// at often enough that the next show's name is up soon after it starts.</summary>
+    private async Task KeepTitlesAsync(MosaicSession session)
+    {
+        while (_current == session)
+        {
+            try
+            {
+                if (_tablo.GuideReady)
+                    session.Titles!.Update(session.Channels, await _tablo.GuideAsync(), DateTime.UtcNow);
+            }
+            catch (Exception ex) { _log.LogDebug("Mosaic titles: {Message}", ex.Message); }
+            await Task.Delay(TimeSpan.FromSeconds(20));
+        }
     }
 
     private void StartFfmpeg(MosaicSession session, IReadOnlyList<string> sources)
@@ -203,8 +303,23 @@ public sealed class MosaicManager : IDisposable
         // once it was on a real television rather than a phone. yadif's `deint=1` only touches
         // frames flagged interlaced, so the 720p60 channels pass through untouched.
         var deinterlace = Environment.GetEnvironmentVariable("TABLOWEB_MOSAIC_DEINT") is not "0";
+        var vaapi = encoder == VideoEncoder.Vaapi;
+        var font = _font is { Length: > 0 } f ? f : null;
+        if (session.Layout == MosaicLayout.Spotlight)
+        {
+            // Antenna channels only: a FAST channel is H.264 from a CDN, with its captions (if any)
+            // somewhere else entirely.
+            session.Captions = [.. Enumerable.Range(0, sources.Count).Select(i =>
+                TabloClient.IsFast(session.Channels[i])
+                    ? null : new PaneCaptions(Path.Combine(session.Dir, $"cc{i}.txt"), WatchBreaks(session, i)))];
+            session.Titles = new PaneTitles(session.Dir, sources.Count);
+            if (font == "fontfile=font.ttf") File.Copy(WindowsFont!, Path.Combine(session.Dir, "font.ttf"), true);
+        }
         args.AddRange(["-filter_complex",
-            BuildFilter(rects, deinterlace, session.BoxThickness, encoder == VideoEncoder.Vaapi)]);
+            session.Layout != MosaicLayout.Spotlight ? BuildFilter(rects, deinterlace, session.BoxThickness, vaapi)
+            : sources.Count == 3 ? BuildSpotlight3Filter(deinterlace, session.BoxThickness, font, vaapi)
+            : BuildSpotlightFilter(deinterlace, session.BoxThickness,
+                [.. session.Captions.Select(c => Path.GetFileName(c?.TextFile))], font, vaapi)]);
 
         args.AddRange(["-map", "[v]"]);
         for (var i = 0; i < sources.Count; i++)
@@ -242,8 +357,21 @@ public sealed class MosaicManager : IDisposable
             Path.Combine(session.Dir, "index-%v.m3u8")
         ]);
 
-        var psi = new ProcessStartInfo(_streams.FfmpegPath)
+        for (var i = 0; i < session.Captions.Length; i++)
         {
+            if (session.Captions[i] is not { } cc) continue;
+            // Through the fifo muxer so trouble on the caption side can never stall or stop the
+            // picture: packets are dropped and the socket is retried instead.
+            args.AddRange([
+                "-map", $"{i}:v:0", "-c:v", "copy", "-f", "fifo", "-fifo_format", "mpeg2video",
+                "-drop_pkts_on_overflow", "1", "-attempt_recovery", "1", "-recover_any_error", "1",
+                "-recovery_wait_time", "1", $"tcp://127.0.0.1:{cc.Port}"
+            ]);
+        }
+
+        var psi = new ProcessStartInfo(FfmpegFullPath)
+        {
+            WorkingDirectory = session.Dir,   // the filters name their text files relative to it
             RedirectStandardError = true,
             RedirectStandardOutput = true,
             RedirectStandardInput = true,   // used to reposition the active-audio box at runtime
@@ -288,9 +416,18 @@ public sealed class MosaicManager : IDisposable
     /// It has to be burned into the video rather than drawn in the page, because in full screen
     /// the picture is the only thing on screen.
     /// </summary>
-    public void SetAudioBox(string id, int pane)
+    /// <param name="focus">The viewer picked this pane (rather than the sound just landing on it).
+    /// Only the spotlight layout cares: the picked pane grows to 75% of the width.</param>
+    /// <param name="auto">The player is carrying out a commercial-break move, not a viewer's press.</param>
+    public void SetAudioBox(string id, int pane, bool focus = false, bool auto = false)
     {
         if (Get(id) is not { } s || s.Rects is not { } rects || pane < 0 || pane >= rects.Length) return;
+
+        if (s.Layout == MosaicLayout.Spotlight)
+        {
+            if (rects.Length == 3) SetSpotlight3(s, pane, focus, auto); else SetSpotlight(s, pane, focus, auto);
+            return;
+        }
 
         var t = s.BoxThickness;
         var (x, y, w, h) = rects[pane];
@@ -311,6 +448,215 @@ public sealed class MosaicManager : IDisposable
             }
             catch (Exception ex) { _log.LogDebug("Mosaic box move failed: {Message}", ex.Message); }
         }
+    }
+
+    /// <summary>
+    /// Spotlight: resize both panes and move the box, on the running ffmpeg. ffmpeg picks up only
+    /// about one stdin command per 100 ms, so everything that can be is derived from the pane
+    /// sizes inside the filtergraph (see BuildSpotlightFilter) and a switch is at most six lines.
+    /// The shrinking pane goes first so the two never overlap on the way.
+    /// </summary>
+    private void SetSpotlight(MosaicSession s, int pane, bool focus, bool auto)
+    {
+        const int cw = CanvasW;
+        var t = s.BoxThickness;
+        var active = focus ? cw * 3 / 4 : cw / 2;
+        var other = cw - active;
+        var boxX = pane == 0 ? t : other + t;
+
+        var widths = new[] { (Pane: pane, W: active), (Pane: 1 - pane, W: other) };
+
+        for (var i = 0; i < s.Captions.Length; i++)
+            if (s.Captions[i] is { } cc) cc.Visible = focus && i != pane;
+        s.Titles?.SetBig(focus ? pane : -1);
+        if (!auto) ViewerPicked(s, pane, focus);
+
+        lock (s.StdinLock)
+        {
+            try
+            {
+                var stdin = s.Process?.StandardInput;
+                if (stdin is null || s.Process!.HasExited) return;
+                // No box around an enlarged pane: its size already says it has the sound. At 50/50 the box is the only sign, so it stays there.
+                if (focus) stdin.Write("cdrawbox -1 enable 0\n");
+                // Smallest first: that is the one giving up room.
+                foreach (var (p, w) in widths.OrderBy(x => x.W))
+                {
+                    // Height too, though it looks derivable: on ffmpeg 6.1.1 an `h=f(ow)` expression
+                    // kept its OLD value with real MPEG-2 input (not with lavfi sources), and
+                    // force_original_aspect_ratio then held the growing pane at its 50% size.
+                    stdin.Write($"cscale@p{p} -1 w {w}\n");
+                    stdin.Write($"cscale@p{p} -1 h {w * 9 / 16}\n");
+                }
+                if (!focus)
+                {
+                    stdin.Write($"cdrawbox -1 x {boxX}\n");
+                    stdin.Write("cdrawbox -1 enable 1\n");
+                }
+            }
+            catch (Exception ex) { _log.LogDebug("Mosaic spotlight move failed: {Message}", ex.Message); }
+        }
+    }
+
+    private void ViewerPicked(MosaicSession s, int pane, bool focus)
+    {
+        s.Switcher?.Pick(focus ? pane : -1);
+        _log.LogInformation("Breaks {Id}: viewer {What}", s.Id, focus ? $"enlarged pane {pane + 1}" : "on the even split");
+    }
+
+    // ---- three panes: the big one on the left, two small ones stacked on the right. The bottom of
+    // the lower small pane lines up with the bottom of the big one. Fractions of a 1080-line canvas.
+    private const int Big3Y = 135, Small3Y1 = 275, Small3Y2 = 675;
+
+    /// <summary>
+    /// Three-pane spotlight. A swap changes only the two panes involved, each taking the other's
+    /// place. The filtergraph works out a pane's place from its size (big = left, small = right
+    /// column), leaving just the size and which of the two small places to command.
+    /// </summary>
+    private void SetSpotlight3(MosaicSession s, int pane, bool focus, bool auto)
+    {
+        const int cw = CanvasW, ch = CanvasH;
+        if (!auto) ViewerPicked(s, pane, focus);
+
+        lock (s.StdinLock)
+        {
+            var old = s.Slots;
+            int[]? slots = null;
+            if (focus)
+            {
+                slots = old is null ? [pane, .. Enumerable.Range(0, 3).Where(p => p != pane)] : [.. old];
+                var from = Array.IndexOf(slots, pane);
+                (slots[0], slots[from]) = (slots[from], slots[0]);
+            }
+            s.Slots = slots;
+            s.Titles?.SetSlots(slots);
+
+            try
+            {
+                var stdin = s.Process?.StandardInput;
+                if (stdin is null || s.Process!.HasExited) return;
+                void Size(int p, int w)
+                {
+                    stdin.Write($"cscale@p{p} -1 w {w}\n");
+                    stdin.Write($"cscale@p{p} -1 h {w * 9 / 16}\n");     // see SetSpotlight: both, always
+                }
+
+                if (slots is not null)
+                {
+                    stdin.Write("cdrawbox -1 enable 0\n");
+                    for (var k = 1; k < 3; k++)
+                    {
+                        if (old is not null && old[k] == slots[k]) continue;
+                        stdin.Write($"coverlay@o{slots[k]} -1 y {Spot3Y(slots[k], k, cw, ch)}\n");
+                        Size(slots[k], cw / 4);
+                    }
+                    if (old is null || old[0] != slots[0]) Size(slots[0], cw * 3 / 4);
+                }
+                else
+                {
+                    // The big one first: it is the one giving up room.
+                    foreach (var p in old ?? []) Size(p, cw / 2);
+                    var (x, y, _, _) = s.Rects![pane];
+                    stdin.Write($"cdrawbox -1 x {x + s.BoxThickness}\n");
+                    stdin.Write($"cdrawbox -1 y {y + s.BoxThickness}\n");
+                    stdin.Write("cdrawbox -1 enable 1\n");
+                }
+            }
+            catch (Exception ex) { _log.LogDebug("Mosaic spotlight move failed: {Message}", ex.Message); }
+        }
+    }
+
+    /// <summary>Overlay y for a pane, from its current width: big, small (in place 1 or 2) or even.</summary>
+    private static string Spot3Y(int pane, int slot, int cw, int ch) =>
+        $"if(gt(w,{cw * 5 / 8}),{ch * Big3Y / 1080},if(lt(w,{cw * 3 / 8}),{ch * (slot == 1 ? Small3Y1 : Small3Y2) / 1080},{(pane == 2 ? ch / 2 : 0)}))";
+
+    private static string BuildSpotlight3Filter(bool deinterlace, int t, string? font, bool vaapi)
+    {
+        const int cw = CanvasW, ch = CanvasH;
+        var half = cw / 2;
+        var sb = new StringBuilder();
+        sb.Append($"color=c=black:s={cw}x{ch}:r={Fps}[bg];");
+        for (var i = 0; i < 3; i++) AppendSpotPane(sb, i, half, deinterlace);
+        for (var i = 0; i < 3; i++)
+        {
+            var x = $"if(gt(w,{cw * 5 / 8}),0,if(lt(w,{cw * 3 / 8}),{cw * 3 / 4},{(i == 0 ? 0 : half)}))";
+            sb.Append($"[{(i == 0 ? "bg" : $"o{i - 1}")}][p{i}]overlay@o{i}=x='{x}':y='{Spot3Y(i, 1, cw, ch)}':")
+              .Append($"eof_action=pass[{(i == 2 ? "vc" : $"o{i}")}];");
+        }
+        sb.Append($"[vc]drawbox=x={t}:y={t}:w={half - 2 * t}:h={half * 9 / 16 - 2 * t}:color=yellow:thickness={t}");
+
+        void Title(int slot, int size, int x, string y)
+        {
+            if (font is null) return;
+            sb.Append($",drawtext=textfile='{PaneTitles.SlotName(slot)}':reload=1:expansion=none:")
+              .Append($"{font}:fontcolor=white:fontsize={ch * size / 1080}:")
+              .Append($"line_spacing={ch * 6 / 1080}:x={x + cw / 160}:y={y}");
+        }
+        Title(0, 40, 0, $"{ch * Big3Y / 1080 - ch / 80}-th");
+        Title(1, 32, cw * 3 / 4, $"{ch * Small3Y1 / 1080 - ch / 80}-th");
+        Title(2, 32, cw * 3 / 4, $"{ch * Small3Y2 / 1080 - ch / 80}-th");
+        Title(3, 32, cw / 40, $"{ch * 3 / 4}-th/2");
+        sb.Append(vaapi ? ",format=nv12,hwupload[v]" : "[v]");
+        return sb.ToString();
+    }
+
+    /// <summary>One resizable pane, always filling a 16:9 cell. eval=frame: it changes size mid-stream.</summary>
+    private static void AppendSpotPane(StringBuilder sb, int i, int width, bool deinterlace) =>
+        sb.Append($"[{i}:v]{(deinterlace ? "yadif=0:-1:1," : "")}fps={Fps},")
+          .Append($"scale@p{i}=w={width}:h={width * 9 / 16}:")
+          .Append("force_original_aspect_ratio=decrease:force_divisible_by=2,")
+          .Append("pad=w='max(iw,trunc(ih*8/9)*2)':h='max(ih,trunc(iw*9/32)*2)':")
+          .Append($"x=(ow-iw)/2:y=(oh-ih)/2:eval=frame,setsar=1[p{i}];");
+
+    /// <summary>
+    /// Two panes whose split can change while running: 50/50, or 75/25 either way. Only each
+    /// pane's size is commanded; the padding of an odd-aspect source to a 16:9 cell, the vertical
+    /// centring and the right pane's position all follow from it.
+    /// </summary>
+    private static string BuildSpotlightFilter(bool deinterlace, int t,
+        IReadOnlyList<string?> captionFiles, string? font, bool vaapi)
+    {
+        const int canvasW = CanvasW, canvasH = CanvasH;
+        var half = canvasW / 2;
+        var sb = new StringBuilder();
+        sb.Append($"color=c=black:s={canvasW}x{canvasH}:r={Fps}[bg];");
+        for (var i = 0; i < 2; i++)
+        {
+            AppendSpotPane(sb, i, half, deinterlace);
+        }
+        sb.Append("[bg][p0]overlay=0:(H-h)/2:eof_action=pass[o0];")
+          .Append("[o0][p1]overlay=W-w:(H-h)/2:eof_action=pass[vc];")
+          .Append($"[vc]drawbox=x={t}:y=(ih-h)/2:w={half - 2 * t}:h=(w+{2 * t})*9/16-{2 * t}:")
+          .Append($"color=yellow:thickness={t}");
+        // The small pane's captions, in the black space under it. The files are blank unless that
+        // pane is the small one, so these need no switching of their own.
+        var quarter = canvasW / 4;
+        for (var i = 0; font is not null && i < captionFiles.Count; i++)
+        {
+            if (captionFiles[i] is not { } file) continue;
+            sb.Append($",drawtext=textfile='{file}':reload=1:expansion=none:")
+              .Append($"{font}:fontcolor=white:")
+              .Append($"fontsize={canvasH * 32 / 1080}:line_spacing={canvasH * 6 / 1080}:")
+              .Append($"x={(i == 0 ? 0 : canvasW - quarter) + canvasW / 160}:y={canvasH * 5 / 8 + canvasH / 100}");
+        }
+        for (var i = 0; font is not null && i < 2; i++)
+        {
+            foreach (var spot in Enum.GetValues<PaneTitles.Spot>())
+            {
+                var width = spot switch
+                {
+                    PaneTitles.Spot.Big => canvasW * 3 / 4, PaneTitles.Spot.Even => half, _ => quarter
+                };
+                var top = (canvasH - width * 9 / 16) / 2;
+                var size = canvasH * (spot == PaneTitles.Spot.Big ? 40 : 32) / 1080;
+                sb.Append($",drawtext=textfile='{PaneTitles.SpotName(i, spot)}':reload=1:expansion=none:")
+                  .Append($"{font}:fontcolor=white:fontsize={size}:")
+                  .Append($"line_spacing={canvasH * 6 / 1080}:")
+                  .Append($"x={(i == 0 ? 0 : canvasW - width) + canvasW / 160}:y={top - canvasH / 80}-th");
+            }
+        }
+        sb.Append(vaapi ? ",format=nv12,hwupload[v]" : "[v]");
+        return sb.ToString();
     }
 
     /// <summary>
@@ -464,11 +810,18 @@ public sealed class MosaicManager : IDisposable
     }
 }
 
+/// <summary>Spotlight = two or three panes; the one the viewer picks takes 75% of the width.</summary>
+public enum MosaicLayout { Grid, Spotlight }
+
+/// <summary>"The sound and the big picture belong on this pane now." Seq grows by one per move.</summary>
+public sealed record MosaicMove(int Seq, int Pane);
+
 public sealed class MosaicSession
 {
     public required string Id { get; init; }
     public required string Dir { get; init; }
     public required IReadOnlyList<string> Channels { get; init; }
+    public MosaicLayout Layout { get; init; }
     public bool Remote { get; init; }
 
     public Process? Process { get; set; }
@@ -479,6 +832,21 @@ public sealed class MosaicSession
     /// <see cref="MosaicManager.SetAudioBox"/> to place the yellow marker.</summary>
     public (int X, int Y, int W, int H)[]? Rects { get; set; }
     public int BoxThickness { get; set; } = 8;
+
+    /// <summary>Three-pane spotlight: which pane is big, upper small, lower small. Null when even.</summary>
+    public int[]? Slots { get; set; }
+
+    /// <summary>Spotlight only: per-pane caption readers (null for a pane that has none).</summary>
+    public PaneCaptions?[] Captions { get; set; } = [];
+
+    /// <summary>Spotlight only: decides where the big pane belongs during commercials.</summary>
+    public BreakSwitcher? Switcher { get; set; }
+
+    /// <summary>The latest commercial-break move, for the page to carry out once per Seq.</summary>
+    public MosaicMove? Move { get; set; }
+
+    /// <summary>Spotlight only: the show names above the panes.</summary>
+    public PaneTitles? Titles { get; set; }
 
     /// <summary>Serialises the `c` command writes to ffmpeg's stdin.</summary>
     public object StdinLock { get; } = new();
@@ -491,9 +859,11 @@ public sealed class MosaicSession
 
     public void Kill()
     {
+        foreach (var c in Captions) c?.Dispose();
         try
         {
             if (Process is { HasExited: false }) Process.Kill(entireProcessTree: true);
+            Process?.WaitForExit(3000);   // Windows will not delete the folder while it is in use
         }
         catch { /* already gone */ }
         Process?.Dispose();

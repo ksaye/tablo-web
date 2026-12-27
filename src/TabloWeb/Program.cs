@@ -314,6 +314,7 @@ app.MapGet("/api/mosaic", async (CancellationToken ct) =>
         running = true,
         id = s.Id,
         url = $"/mosaic/{s.Id}/master.m3u8",
+        layout = s.Layout.ToString().ToLowerInvariant(),
         channels = await ResolveChannels(tablo, s.Channels, ct)
     });
 });
@@ -323,14 +324,18 @@ app.MapPost("/api/mosaic", async (HttpContext http, MosaicRequest request, Cance
     var paths = (request.Channels ?? []).Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
     if (paths.Count is < 2 or > 4)
         return Results.BadRequest(new { error = "Pick between 2 and 4 channels for multi-view." });
+    // "spotlight" lets a player enlarge the pane it is listening to; the page here uses the grid.
+    var layout = string.Equals(request.Layout, "spotlight", StringComparison.OrdinalIgnoreCase)
+        ? MosaicLayout.Spotlight : MosaicLayout.Grid;
 
     try
     {
-        var s = await mosaics.StartAsync(paths, Caller.IsRemote(http), ct);
+        var s = await mosaics.StartAsync(paths, layout, Caller.IsRemote(http), ct);
         return Results.Ok(new
         {
             id = s.Id,
             url = $"/mosaic/{s.Id}/master.m3u8",
+            layout = s.Layout.ToString().ToLowerInvariant(),
             channels = await ResolveChannels(tablo, s.Channels, ct)
         });
     }
@@ -349,7 +354,7 @@ app.MapGet("/api/mosaic/{id}", (string id) =>
     var s = mosaics.Get(id);
     return s is null
         ? Results.NotFound(new { error = "That multi-view session has ended." })
-        : Results.Ok(new { id = s.Id, alive = s.Alive, finished = s.Finished, lastError = s.LastError });
+        : Results.Ok(new { id = s.Id, alive = s.Alive, finished = s.Finished, lastError = s.LastError, move = s.Move });
 });
 
 app.MapPost("/api/mosaic/{id}/stop", (string id) => { mosaics.Stop(id); return Results.Ok(new { }); });
@@ -358,7 +363,7 @@ app.MapPost("/api/mosaic/{id}/stop", (string id) => { mosaics.Stop(id); return R
 // ffmpeg, no restart. Called by the page on every audio-pane change (including the auto-cycle).
 app.MapPost("/api/mosaic/{id}/audio", (string id, MosaicAudioRequest req) =>
 {
-    mosaics.SetAudioBox(id, req.Pane);
+    mosaics.SetAudioBox(id, req.Pane, req.Focus == true, req.Auto == true);
     return Results.Ok(new { });
 });
 
@@ -409,9 +414,11 @@ static void LoadDotEnv()
 
 public sealed record PlayRequest(string Path, bool Live, double? Position, int? Duration);
 
-public sealed record MosaicRequest(string[]? Channels);
+public sealed record MosaicRequest(string[]? Channels, string? Layout = null);
 
-public sealed record MosaicAudioRequest(int Pane);
+/// <param name="Focus">Picked by the viewer: enlarges the pane in the spotlight layout.</param>
+/// <param name="Auto">Carrying out a commercial-break move rather than a press.</param>
+public sealed record MosaicAudioRequest(int Pane, bool? Focus = null, bool? Auto = null);
 
 /// <summary>Loads the guide and recordings in the background so the first visitor isn't the one who waits.</summary>
 public sealed class Warmer(TabloSession session) : BackgroundService

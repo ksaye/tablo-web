@@ -141,7 +141,22 @@ the sound back to the auto-cycle.
 | `TABLOWEB_MOSAIC_DIR` | `mosaic/` beside the binary | Where the tiled segments are written |
 | `TABLOWEB_MOSAIC_DEINT` | on | Deinterlace each pane (`0` to skip) |
 | `TABLOWEB_MOSAIC_LOWRES` | `0` | Decode MPEG-2 at half (`1`) or quarter (`2`) resolution |
+| `TABLOWEB_BREAK_SWITCH` | on | Leave a channel during its commercials, in the Fire TV layout below (`0` to stay put) |
 | `TABLOWEB_MOSAIC_BOX_THICKNESS` | `8` | Pixel width of the "this pane has the sound" border |
+
+**On a Fire TV, the channel you pick gets bigger.** The [Fire TV app](https://github.com/ksaye/tablo-firetv)
+asks for a different layout when two or three channels are shown: left and right give a channel the sound
+*and* 75% of the width, and the others shrink to 25%. Show titles come from the guide, and with two
+channels the small one's closed captions run underneath it. Titles and captions need an ffmpeg with
+`drawtext` and a font (`fonts-dejavu-extra` on Debian and Ubuntu; the Docker image and Windows have what
+they need). Without them the pictures still work, and the log says why there is no text.
+
+**It leaves commercials by itself.** While a channel is enlarged, the server reads its closed captions.
+Live television is captioned as it is spoken, commercials beforehand, and the two look different in
+the signal. When the picked channel goes to a break the big picture and the sound move to one that is
+not in a break, and come back when it does. This works for live programmes on antenna channels;
+films and recorded shows are captioned like commercials, so nothing is assumed about them. It is a
+judgement and sometimes wrong: a long silence can look like a break for a few seconds.
 
 **One mosaic at a time, and it takes every tuner it can get.** Starting one stops any plain live
 stream to free a tuner, because a pane that cannot tune just shows black. Recordings are left
