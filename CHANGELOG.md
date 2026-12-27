@@ -8,7 +8,7 @@ For the Fire TV app (1.2.0 or later), with two or three channels. The web page k
   stream with no restart (`MosaicLayout.Spotlight`). Asked for with `"layout": "spotlight"` on
   `POST /api/mosaic`; an ffmpeg that cannot do it falls back to the grid.
 - **Show titles** above the pictures, and with two channels **closed captions** under the small one.
-- **It moves off commercials** to a channel that is not in a break, and back afterwards, judged from
+- **It moves off commercials** to a channel that is not in a break, judged from
   the style of the captions (`BreakDetector.cs`). `TABLOWEB_BREAK_SWITCH=0` turns it off, and
   `"hold": true` on `POST /api/mosaic/{id}/audio` stops it for a minute.
 - The Docker image now includes `fonts-dejavu-extra`, for the titles.

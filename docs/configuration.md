@@ -154,9 +154,9 @@ they need). Without them the pictures still work, and the log says why there is 
 **It leaves commercials by itself.** While a channel is enlarged, the server reads its closed captions.
 Live television is captioned as it is spoken, commercials beforehand, and the two look different in
 the signal. When the picked channel goes to a break the big picture and the sound move to one that is
-not in a break, and come back when it does. This works for live programmes on antenna channels;
+not in a break, and stay there until that one goes to a commercial too. This works for live programmes on antenna channels;
 films and recorded shows are captioned like commercials, so nothing is assumed about them. It is a
-judgement and sometimes wrong: a long silence can look like a break for a few seconds.
+judgement and sometimes wrong: a long silence can look like a break.
 Picking a channel with left or right also stops the automatic moves for a minute.
 
 **One mosaic at a time, and it takes every tuner it can get.** Starting one stops any plain live
