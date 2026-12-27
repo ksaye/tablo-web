@@ -15,9 +15,12 @@ public sealed class BreakDetector
     private static readonly TimeSpan LiveRun = TimeSpan.FromSeconds(20);
     private const int LiveLines = 8;
     private static readonly TimeSpan EnterHold = TimeSpan.FromSeconds(3);
-    /// <summary>Plenty of commercials carry no captions at all, so silence counts too. Live football
-    /// was never quiet for more than 2.5 s; the break had several gaps of about 15 s.</summary>
-    private static readonly TimeSpan Silence = TimeSpan.FromSeconds(6);
+    /// <summary>Plenty of commercials carry no captions at all, so silence counts too, but only a long
+    /// one: over one football afternoon 6 s made 37 false calls (pauses of up to 14 s or so) against 18
+    /// real breaks. At 15 s about 3 of the 37 are left, and no real break is lost.</summary>
+    private static readonly TimeSpan Silence = TimeSpan.FromSeconds(15);
+    /// <summary>A gap this long starts the count of live lines over, while nothing is known yet.</summary>
+    private static readonly TimeSpan RunGap = TimeSpan.FromSeconds(6);
 
     /// <summary>A network promo is captioned live-style too (one ran 10 s and passed for the game).</summary>
     private static readonly TimeSpan SteadyAfter = TimeSpan.FromSeconds(15);
@@ -64,7 +67,7 @@ public sealed class BreakDetector
             _run++;
             // Two lines close together, so one stray command does not end a break.
             if (Current == State.Break && _run >= 2 && now - _lastRoll < ReturnWindow) Set(State.Programme, now);
-            else if (Current == State.Unknown && now - _lastRoll >= Silence) { _run = 1; _runStart = now; }
+            else if (Current == State.Unknown && now - _lastRoll >= RunGap) { _run = 1; _runStart = now; }
             else if (Current == State.Unknown && _run >= LiveLines && now - _runStart >= LiveRun) Set(State.Programme, now);
             _lastRoll = now;
             Heard(now);
