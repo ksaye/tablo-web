@@ -257,7 +257,10 @@ public sealed class MosaicManager : IDisposable
         // NOT -nostdin: the "active audio" yellow box is a single drawbox filter repositioned at
         // runtime by writing `c` commands to ffmpeg's stdin (see SetAudioBox) — no restart, no
         // extra library. ffmpeg only reads stdin when -nostdin is absent.
-        var args = new List<string> { "-hide_banner", "-loglevel", "warning", "-fflags", "+genpts" };
+        // ffmpeg 7 and later look at stdin only once per stats period, half a second by default, and
+        // enlarging a pane takes up to nine commands. Nothing is printed at this log level.
+        var args = new List<string>
+            { "-hide_banner", "-loglevel", "warning", "-stats_period", "0.05", "-fflags", "+genpts" };
 
         // VA-API needs its render node opened before the inputs. Decoding stays in software for
         // the same reason live TV does it that way: broadcast MPEG-2 off an aerial is ragged, and
