@@ -410,6 +410,17 @@ public sealed class MosaicManager : IDisposable
         session.Touch();
     }
 
+    /// <summary>How long a viewer's "leave it alone" lasts.</summary>
+    private static readonly TimeSpan BreakHold = TimeSpan.FromMinutes(1);
+
+    /// <summary>Make no commercial moves for a minute.</summary>
+    public void HoldBreaks(string id)
+    {
+        if (Get(id) is not { Switcher: { } switcher } s) return;
+        switcher.Hold(BreakHold);
+        _log.LogInformation("Breaks {Id}: held for {Secs:F0}s", s.Id, BreakHold.TotalSeconds);
+    }
+
     /// <summary>
     /// Move the yellow "this pane has the sound" box onto <paramref name="pane"/>. Done by
     /// writing `c` (send-command) lines to the running ffmpeg's stdin — the drawbox filter takes
@@ -863,6 +874,7 @@ public sealed class MosaicSession
     public void Kill()
     {
         foreach (var c in Captions) c?.Dispose();
+        Switcher?.Dispose();
         try
         {
             if (Process is { HasExited: false }) Process.Kill(entireProcessTree: true);

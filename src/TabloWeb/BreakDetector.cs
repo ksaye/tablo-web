@@ -105,13 +105,39 @@ public sealed class BreakDetector
 /// Where the enlarged pane should be, given the viewer's pick and what is in a commercial. The
 /// viewer's pick is "home": leave it when it goes to a break, come back when the break ends.
 /// </summary>
-public sealed class BreakSwitcher(Action<int, string> move, int panes = 2)
+public sealed class BreakSwitcher(Action<int, string> move, int panes = 2) : IDisposable
 {
     private readonly object _gate = new();
     private readonly BreakDetector.State[] _state = new BreakDetector.State[panes];
     private readonly bool[] _steady = [.. Enumerable.Repeat(true, panes)];
     private int _home = -1, _at = -1;
     private bool _armed;
+    private Timer? _hold;
+
+    /// <summary>Make no moves for a while. What the channels do meanwhile is still noted, and acted
+    /// on when the time is up. Asking again starts the time over.</summary>
+    public void Hold(TimeSpan time)
+    {
+        lock (_gate)
+        {
+            _hold?.Dispose();
+            Timer? mine = null;
+            mine = new Timer(_ =>
+            {
+                lock (_gate)
+                {
+                    if (_hold != mine) return;      // held again, or disposed, as this one ran out
+                    _hold!.Dispose();
+                    _hold = null;
+                    Decide();
+                }
+            }, null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            _hold = mine;
+            mine.Change(time, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    public void Dispose() { lock (_gate) { _hold?.Dispose(); _hold = null; _home = -1; } }
 
     /// <param name="pane">The pane the viewer enlarged, or -1 for the even split (nothing moves).</param>
     public void Pick(int pane)
@@ -132,28 +158,33 @@ public sealed class BreakSwitcher(Action<int, string> move, int panes = 2)
         {
             _state[pane] = state;
             _steady[pane] = steady || state != BreakDetector.State.Programme;
-            if (_home < 0) return;
-
-            if (_state[_home] != BreakDetector.State.Break)
-            {
-                _armed = true;
-                if (_at == _home) return;
-                _at = _home;
-                move(_home, "the picked channel is back");
-                return;
-            }
-
-            // Home is in a break. Stay with wherever we are unless that is in one too.
-            if (_state[_at] != BreakDetector.State.Break || (_at == _home && !_armed)) return;
-            // One known to be live first, then one nothing is known about; nearest to home in a tie.
-            var next = Enumerable.Range(1, panes - 1).Select(k => (_home + k) % panes)
-                .Where(p => p != _at && _state[p] != BreakDetector.State.Break && _steady[p])
-                .OrderByDescending(p => _state[p] == BreakDetector.State.Programme)
-                .Cast<int?>().FirstOrDefault();
-            if (next is not { } to) return;
-            var why = _at == _home ? "the picked channel is in a commercial" : "this one went to a commercial too";
-            _at = to;
-            move(to, why);
+            if (_home >= 0 && _state[_home] != BreakDetector.State.Break) _armed = true;
+            if (_hold is null) Decide();
         }
+    }
+
+    private void Decide()
+    {
+        if (_home < 0) return;
+
+        if (_state[_home] != BreakDetector.State.Break)
+        {
+            if (_at == _home) return;
+            _at = _home;
+            move(_home, "the picked channel is back");
+            return;
+        }
+
+        // Home is in a break. Stay with wherever we are unless that is in one too.
+        if (_state[_at] != BreakDetector.State.Break || (_at == _home && !_armed)) return;
+        // One known to be live first, then one nothing is known about; nearest to home in a tie.
+        var next = Enumerable.Range(1, panes - 1).Select(k => (_home + k) % panes)
+            .Where(p => p != _at && _state[p] != BreakDetector.State.Break && _steady[p])
+            .OrderByDescending(p => _state[p] == BreakDetector.State.Programme)
+            .Cast<int?>().FirstOrDefault();
+        if (next is not { } to) return;
+        var why = _at == _home ? "the picked channel is in a commercial" : "this one went to a commercial too";
+        _at = to;
+        move(to, why);
     }
 }

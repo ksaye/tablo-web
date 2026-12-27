@@ -157,6 +157,7 @@ the signal. When the picked channel goes to a break the big picture and the soun
 not in a break, and come back when it does. This works for live programmes on antenna channels;
 films and recorded shows are captioned like commercials, so nothing is assumed about them. It is a
 judgement and sometimes wrong: a long silence can look like a break for a few seconds.
+Left on the remote moves one channel to the left and also stops the automatic moves for a minute.
 
 **One mosaic at a time, and it takes every tuner it can get.** Starting one stops any plain live
 stream to free a tuner, because a pane that cannot tune just shows black. Recordings are left

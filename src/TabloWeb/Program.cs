@@ -363,6 +363,7 @@ app.MapPost("/api/mosaic/{id}/stop", (string id) => { mosaics.Stop(id); return R
 // ffmpeg, no restart. Called by the page on every audio-pane change (including the auto-cycle).
 app.MapPost("/api/mosaic/{id}/audio", (string id, MosaicAudioRequest req) =>
 {
+    if (req.Hold == true) mosaics.HoldBreaks(id);   // before the pick, so nothing slips in between
     mosaics.SetAudioBox(id, req.Pane, req.Focus == true, req.Auto == true);
     return Results.Ok(new { });
 });
@@ -417,8 +418,9 @@ public sealed record PlayRequest(string Path, bool Live, double? Position, int? 
 public sealed record MosaicRequest(string[]? Channels, string? Layout = null);
 
 /// <param name="Focus">Picked by the viewer: enlarges the pane in the spotlight layout.</param>
+/// <param name="Hold">Make no commercial moves for a minute.</param>
 /// <param name="Auto">Carrying out a commercial-break move rather than a press.</param>
-public sealed record MosaicAudioRequest(int Pane, bool? Focus = null, bool? Auto = null);
+public sealed record MosaicAudioRequest(int Pane, bool? Focus = null, bool? Auto = null, bool? Hold = null);
 
 /// <summary>Loads the guide and recordings in the background so the first visitor isn't the one who waits.</summary>
 public sealed class Warmer(TabloSession session) : BackgroundService
